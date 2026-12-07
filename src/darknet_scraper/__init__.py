@@ -64,6 +64,11 @@ WORKER_RESTART_MAX = 600.0
 WORKER_MIN_UPTIME = 600.0
 WORKER_MAX_QUICK_CRASHES = 5
 
+# Bad review pages (not a comments page, or empty in a paged shop) are
+# skipped and retried on the next run. This many in a row means the session
+# or the site is failing, so the shop is stopped instead.
+MAX_BAD_PAGES_IN_A_ROW = 5
+
 
 def log_progress(message: str) -> None:
     """Write a shop-level milestone to both the console and the log file.
@@ -353,6 +358,18 @@ def scrape_all_reviews(
             continue
 
         soup = BeautifulSoup(page_html, "html.parser")
+        if not s.is_comments_page(soup):
+            log_progress(
+                f"[{shop_num}/{total_shops}] First review page for {shop_id} is not a "
+                f"comments page, skipping shop"
+            )
+            logger.error(
+                f"Shop {shop_id}: first review page is not a comments page "
+                f"(redirect/login/error page?), CSV not written"
+            )
+            incomplete_shops += 1
+            continue
+
         last_page = s.get_last_page_number(soup)
         if not last_page:
             log_progress(f"[{shop_num}/{total_shops}] Could not determine last page for {shop_id}")
@@ -362,6 +379,8 @@ def scrape_all_reviews(
         logger.info(f"Shop {shop_id}: found {last_page} review pages")
         shop_reviews = []
         complete = True
+        bad_pages = 0
+        bad_streak = 0
         page_pbar = tqdm(
             range(1, last_page + 1),
             desc="  Review pages",
@@ -376,6 +395,15 @@ def scrape_all_reviews(
 
             if cache_filename in cached_pages:
                 cached = load_cache_entry(cache_dir / cache_filename)
+                # An empty cached page is never trusted: before the redirect
+                # fix, a redirect/login page was cached as "0 reviews". It is
+                # fetched again; page 1 reuses the live page loaded above.
+                if cached is not None and not cached["result"]:
+                    logger.warning(
+                        f"Shop {shop_id}, review page {page_num}/{last_page}: "
+                        f"cached page is empty, fetching it again"
+                    )
+                    cached = None
                 if cached is not None:
                     cached_reviews = cached["result"]
                     shop_reviews.extend(cached_reviews)
@@ -384,6 +412,7 @@ def scrape_all_reviews(
                         f"loaded {len(cached_reviews)} reviews from cache"
                     )
                     page_pbar.set_postfix(reviews=len(shop_reviews))
+                    bad_streak = 0
                     continue
                 cached_pages.discard(cache_filename)
 
@@ -407,6 +436,35 @@ def scrape_all_reviews(
 
             soup = BeautifulSoup(page_html, "html.parser")
             reviews = s.scrape_shop_reviews(soup)
+            # A bad page is skipped: not cached, and the shop gets no CSV, so
+            # the next run fetches just the skipped pages again (the rest come
+            # from cache). Bad means not a comments page (redirect/login/error
+            # page), or no reviews in a paged shop, where every page has some;
+            # 0 reviews is only real for a shop with a single page.
+            if page_num > 1 and not s.is_comments_page(soup):
+                problem = "is not a comments page (redirect/login/error page?)"
+            elif not reviews and last_page > 1:
+                problem = f"has no reviews but the shop has {last_page} pages"
+            else:
+                problem = None
+            if problem:
+                complete = False
+                bad_pages += 1
+                bad_streak += 1
+                logger.error(
+                    f"Shop {shop_id}: review page {page_num}/{last_page} {problem}, "
+                    f"skipped and not cached"
+                )
+                # Several in a row means the session or the site is failing,
+                # not one bad page: stop instead of burning requests.
+                if bad_streak >= MAX_BAD_PAGES_IN_A_ROW:
+                    log_progress(
+                        f"[{shop_num}/{total_shops}] {bad_streak} bad review pages in a row "
+                        f"for {shop_id}, stopping this shop"
+                    )
+                    break
+                continue
+            bad_streak = 0
             if not reviews:
                 logger.warning(f"Shop {shop_id}, review page {page_num}/{last_page}: no reviews found")
             for review in reviews:
@@ -439,7 +497,10 @@ def scrape_all_reviews(
         # on the next run (cheaply, from the page cache) instead of looking done.
         if not complete:
             incomplete_shops += 1
-            log_progress(f"[{shop_num}/{total_shops}] Shop {shop_id}: incomplete, CSV not written")
+            skipped = f", {bad_pages} bad pages skipped" if bad_pages else ""
+            log_progress(
+                f"[{shop_num}/{total_shops}] Shop {shop_id}: incomplete{skipped}, CSV not written"
+            )
             continue
 
         write_atomic(

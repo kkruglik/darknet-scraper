@@ -355,6 +355,20 @@ class Scraper:
         except ValueError:
             return None
 
+    def is_comments_page(self, soup: BeautifulSoup) -> bool:
+        """True for a real shop comments page, even one with no reviews.
+
+        A redirect, login, captcha or error page also has no review blocks,
+        so "no reviews parsed" alone can't tell an empty shop from a broken
+        page. Every real comments page has the shop header and the comments
+        container, whatever its review count. The site spells the container
+        class with a Cyrillic "с" (review_сomments).
+        """
+        return (
+            soup.find("div", class_="shop_panel_info") is not None
+            and soup.find("div", class_="review_сomments") is not None
+        )
+
     def scrape_shop_reviews(self, soup: BeautifulSoup) -> list[dict]:
         comments_data = []
         comment_blocks = soup.find_all("div", class_="review_comments_info")

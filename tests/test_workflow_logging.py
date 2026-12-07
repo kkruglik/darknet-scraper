@@ -200,6 +200,138 @@ class WorkflowLoggingTests(unittest.TestCase):
         self.assertIn("WARNING:darknet_scraper:Shop 101, review page 1/1: no reviews found", messages)
         self.assertTrue(pd.read_csv(self.output_dir / "101.csv").empty)
 
+    def test_first_page_that_is_not_a_comments_page_leaves_shop_without_csv(self):
+        self.scraper.is_comments_page.return_value = False
+        self.scraper.scrape_shop_reviews.return_value = []
+
+        with self.assertLogs("darknet_scraper", level="INFO") as logs:
+            self.scrape_reviews()
+
+        messages = "\n".join(logs.output)
+        self.assertIn("first review page is not a comments page", messages)
+        self.assertIn("skipped=0, incomplete=1", messages)
+        self.assertFalse((self.output_dir / "101.csv").exists())
+        self.assertEqual(list(self.cache_dir.glob("*.json")), [])
+
+    def page_file(self, page_num):
+        url = self.scraper.build_url("shop_comments", 101)
+        return self.cache_dir / (self.scraper.hash_url(f"{url}?p={page_num}") + ".json")
+
+    def test_page_that_is_not_a_comments_page_is_skipped_and_the_rest_fetched(self):
+        self.scraper.get_last_page_number.return_value = 3
+        # First page check (before paging), then pages 2 and 3.
+        self.scraper.is_comments_page.side_effect = [True, False, True]
+        self.scraper.scrape_shop_reviews.return_value = [{"author": "fresh"}]
+
+        with self.assertLogs("darknet_scraper", level="INFO") as logs:
+            self.scrape_reviews()
+
+        messages = "\n".join(logs.output)
+        self.assertIn("review page 2/3 is not a comments page", messages)
+        self.assertIn("skipped and not cached", messages)
+        self.assertIn("incomplete, 1 bad pages skipped, CSV not written", messages)
+        self.assertFalse((self.output_dir / "101.csv").exists())
+        self.assertEqual(self.scraper.load_url.call_count, 3)
+        self.assertTrue(self.page_file(1).exists())
+        self.assertFalse(self.page_file(2).exists())
+        self.assertTrue(self.page_file(3).exists())
+
+    def test_empty_page_in_a_paged_shop_is_skipped_and_the_rest_fetched(self):
+        self.scraper.get_last_page_number.return_value = 3
+        self.scraper.scrape_shop_reviews.side_effect = [
+            [{"author": "p1"}],
+            [],
+            [{"author": "p3"}],
+        ]
+
+        with self.assertLogs("darknet_scraper", level="INFO") as logs:
+            self.scrape_reviews()
+
+        messages = "\n".join(logs.output)
+        self.assertIn("review page 2/3 has no reviews but the shop has 3 pages", messages)
+        self.assertIn("skipped=0, incomplete=1", messages)
+        self.assertFalse((self.output_dir / "101.csv").exists())
+        self.assertFalse(self.page_file(2).exists())
+        self.assertTrue(self.page_file(3).exists())
+
+    def test_skipped_page_is_fetched_on_the_next_run_and_csv_written(self):
+        self.scraper.get_last_page_number.return_value = 3
+        self.scraper.scrape_shop_reviews.side_effect = [
+            [{"author": "p1"}],
+            [],
+            [{"author": "p3"}],
+        ]
+        self.scrape_reviews()
+        self.scraper.load_url.reset_mock()
+        self.scraper.scrape_shop_reviews.side_effect = [[{"author": "p2"}]]
+
+        self.scrape_reviews()
+
+        url = self.scraper.build_url("shop_comments", 101)
+        # Live first page for pagination, then only the page skipped last time.
+        self.assertEqual(
+            [c.args[0] for c in self.scraper.load_url.call_args_list], [url, f"{url}?p=2"]
+        )
+        rows = pd.read_csv(self.output_dir / "101.csv")
+        self.assertEqual(rows["author"].to_list(), ["p1", "p2", "p3"])
+
+    def test_many_bad_pages_in_a_row_stop_the_shop(self):
+        self.scraper.get_last_page_number.return_value = 20
+        self.scraper.scrape_shop_reviews.side_effect = [[{"author": "p1"}]] + [[]] * 19
+
+        with self.assertLogs("darknet_scraper", level="INFO") as logs:
+            self.scrape_reviews()
+
+        messages = "\n".join(logs.output)
+        self.assertIn("5 bad review pages in a row", messages)
+        # Page 1 is the live first page; pages 2-6 are the five bad ones.
+        self.assertEqual(self.scraper.load_url.call_count, 6)
+        self.assertFalse((self.output_dir / "101.csv").exists())
+
+    def test_empty_cached_pages_are_fetched_again(self):
+        url = self.scraper.build_url("shop_comments", 101)
+        self.cache_page(f"{url}?p=1", [])
+        self.cache_page(f"{url}?p=2", [])
+        self.scraper.scrape_shop_reviews.return_value = [{"author": "fresh"}]
+
+        with self.assertLogs("darknet_scraper", level="INFO") as logs:
+            self.scrape_reviews()
+
+        messages = "\n".join(logs.output)
+        self.assertIn("review page 1/2: cached page is empty, fetching it again", messages)
+        self.assertIn("review page 2/2: cached page is empty, fetching it again", messages)
+        # Page 1 reuses the live first page; only page 2 is requested again.
+        self.assertEqual(
+            [c.args[0] for c in self.scraper.load_url.call_args_list], [url, f"{url}?p=2"]
+        )
+        rows = pd.read_csv(self.output_dir / "101.csv")
+        self.assertEqual(rows["author"].to_list(), ["fresh", "fresh"])
+
+
+class CommentsPageTests(unittest.TestCase):
+    def setUp(self):
+        self.scraper = Scraper("https://example.test", {}, {})
+
+    def soup(self, html):
+        from bs4 import BeautifulSoup
+
+        return BeautifulSoup(html, "html.parser")
+
+    def test_real_comments_page_without_reviews_is_recognised(self):
+        html = (
+            '<div class="shop_panel_info"><h1 class="shop_title">Shop</h1></div>'
+            '<div class="review_сomments"><div class="review_сomments_wrap"></div></div>'
+        )
+        self.assertTrue(self.scraper.is_comments_page(self.soup(html)))
+
+    def test_login_or_redirect_page_is_rejected(self):
+        html = '<form class="authorization-block"><input name="login"></form>'
+        self.assertFalse(self.scraper.is_comments_page(self.soup(html)))
+
+    def test_latin_spelling_of_the_container_does_not_count(self):
+        html = '<div class="shop_panel_info"></div><div class="review_comments"></div>'
+        self.assertFalse(self.scraper.is_comments_page(self.soup(html)))
+
 
 class CacheKeyTests(unittest.TestCase):
     def setUp(self):
